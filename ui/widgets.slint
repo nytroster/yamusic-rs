@@ -255,6 +255,7 @@ export component Field inherits TextInput {
     key-pressed(e) => {
         if e.text == Key.Escape {
             self.escape();
+            self.clear-focus();
             return reject;
         }
         if !e.modifiers.control || e.modifiers.alt {

@@ -80,6 +80,17 @@ export component AppWindow inherits Window {
     default-font-family: "YS Text";
     default-font-size: 16px;
     background: Theme.background-color-primary-enabled-basic;
+    forward-focus: fs;
+
+    fs := FocusScope {
+        key-pressed(e) => {
+            if (e.text == " " || e.text == Key.Space) && !App.logged-out {
+                App.play-pause();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     property <bool> new-vibe: App.page == Page.wave;
     changed width => { App.window-resized(); }
