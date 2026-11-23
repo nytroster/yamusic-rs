@@ -186,6 +186,10 @@ export global App {
     in property <string> app-name;
     in property <[WheelEntry]> wheel;
     in property <bool> pinned;
+    in-out property <int> focus-token;
+    public function focus-main() {
+        focus-token += 1;
+    }
 
     // Аккаунт
     in property <string> login;

@@ -83,6 +83,9 @@ export component AppWindow inherits Window {
     forward-focus: fs;
 
     fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: true;
         key-pressed(e) => {
             if (e.text == " " || e.text == Key.Space) && !App.logged-out {
                 App.play-pause();
@@ -90,6 +93,15 @@ export component AppWindow inherits Window {
             }
             return reject;
         }
+    }
+
+    property <int> focus-token <=> App.focus-token;
+    changed focus-token => { fs.focus(); }
+    property <Page> current-page <=> App.page;
+    changed current-page => { fs.focus(); }
+
+    public function focus-main() {
+        fs.focus();
     }
 
     property <bool> new-vibe: App.page == Page.wave;

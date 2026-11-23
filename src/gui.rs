@@ -401,6 +401,7 @@ impl Ctx {
     fn navigate(self: &Rc<Self>, page: Page, key: Option<String>, remember: bool) {
         let ui = self.ui();
         let app = ui.global::<App>();
+        app.invoke_focus_main();
         let from = app.get_page();
         if remember {
             let cur = self.here();
@@ -2665,6 +2666,7 @@ impl Ctx {
     }
 
     fn play_tracks(self: &Rc<Self>, tracks: Vec<Track>, start: usize, kind: ListKind, id: &str, title: &str) {
+        self.ui().global::<App>().invoke_focus_main();
         if tracks.is_empty() {
             return;
         }

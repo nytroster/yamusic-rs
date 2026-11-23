@@ -18,6 +18,15 @@ export component SearchPage inherits Rectangle {
         height: root.height;
         content-height: content.preferred-height + header-h;
 
+        TouchArea {
+            width: parent.width;
+            height: max(parent.height, content.preferred-height + header-h);
+            clicked => {
+                field.clear-focus();
+                App.focus-main();
+            }
+        }
+
         content := VerticalLayout {
             y: header-h;
             padding-left: pad;
@@ -52,8 +61,16 @@ export component SearchPage inherits Rectangle {
                         visible: i < 8;
                         line: r;
                         index: i;
-                        play => { App.play-chart(i); }
-                        like => { App.like-chart(i); }
+                        play => {
+                            field.clear-focus();
+                            App.focus-main();
+                            App.play-chart(i);
+                        }
+                        like => {
+                            field.clear-focus();
+                            App.focus-main();
+                            App.like-chart(i);
+                        }
                     }
                 }
             }
@@ -100,8 +117,16 @@ export component SearchPage inherits Rectangle {
                         item: t;
                         block: "results";
                         index: i;
-                        play => { App.play-result(i); }
-                        like => { App.like-result(i); }
+                        play => {
+                            field.clear-focus();
+                            App.focus-main();
+                            App.play-result(i);
+                        }
+                        like => {
+                            field.clear-focus();
+                            App.focus-main();
+                            App.like-result(i);
+                        }
                     }
                 }
                 Shelf { title: T.t("Исполнители"); block: "sr-artists"; items: App.sr-artists; size: 186px; arrows: false; }
@@ -116,6 +141,13 @@ export component SearchPage inherits Rectangle {
         y: 0;
         height: header-h - 24px;
         background: Theme.background-color-primary-enabled-content;
+
+        TouchArea {
+            clicked => {
+                field.clear-focus();
+                App.focus-main();
+            }
+        }
 
         NavArrows {
             x: pad;
@@ -150,7 +182,10 @@ export component SearchPage inherits Rectangle {
                 color: Theme.controls-color-primary-text-enabled-variant;
                 vertical-alignment: center;
                 edited => { App.search-edited(self.text); }
-                accepted => { self.clear-focus(); }
+                accepted => {
+                    self.clear-focus();
+                    App.focus-main();
+                }
             }
             if App.search-text != "": Rectangle {
                 x: parent.width - 40px;
@@ -162,6 +197,8 @@ export component SearchPage inherits Rectangle {
                     clicked => {
                         App.search-text = "";
                         App.search-edited("");
+                        field.clear-focus();
+                        App.focus-main();
                     }
                 }
             }
@@ -173,8 +210,24 @@ export component SearchPage inherits Rectangle {
             height: 36px;
             spacing: 8px;
             alignment: start;
-            Tab { text: T.t("Популярное"); selected: App.search-tab == 0; clicked => { App.search-tab = 0; } }
-            Tab { text: T.t("История"); selected: App.search-tab == 1; clicked => { App.search-tab = 1; } }
+            Tab {
+                text: T.t("Популярное");
+                selected: App.search-tab == 0;
+                clicked => {
+                    field.clear-focus();
+                    App.focus-main();
+                    App.search-tab = 0;
+                }
+            }
+            Tab {
+                text: T.t("История");
+                selected: App.search-tab == 1;
+                clicked => {
+                    field.clear-focus();
+                    App.focus-main();
+                    App.search-tab = 1;
+                }
+            }
         }
     }
 }

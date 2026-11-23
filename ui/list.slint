@@ -367,6 +367,10 @@ export component ListPage inherits Rectangle {
                 color: Theme.controls-color-primary-text-enabled-variant;
                 vertical-alignment: center;
                 edited => { App.filter-changed(self.text); }
+                accepted => {
+                    self.clear-focus();
+                    App.focus-main();
+                }
             }
             if App.list-filter != "": Icon {
                 x: parent.width - 32px;
@@ -378,6 +382,8 @@ export component ListPage inherits Rectangle {
                     clicked => {
                         App.list-filter = "";
                         App.filter-changed("");
+                        field.clear-focus();
+                        App.focus-main();
                     }
                 }
             }
