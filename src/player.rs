@@ -468,7 +468,12 @@ impl Engine {
 
     fn run(mut self, rx: Receiver<Msg>) {
         loop {
-            match rx.recv_timeout(Duration::from_millis(200)) {
+            let timeout = if self.loaded && !self.paused {
+                Duration::from_millis(30)
+            } else {
+                Duration::from_millis(200)
+            };
+            match rx.recv_timeout(timeout) {
                 Ok(msg) => {
                     self.handle(msg);
                     self.sync();
@@ -857,14 +862,17 @@ impl Engine {
     fn sync(&mut self) {
         let playing = self.loaded && !self.paused && self.sink().map(|s| !s.is_paused()).unwrap_or(false);
         let pos = if self.loaded { self.pos() } else { 0.0 };
-        let upcoming: Vec<Track> = self.queue.iter().take(30).cloned().collect();
         let mut s = self.shared.lock().unwrap();
         s.playing = playing;
         s.position = pos;
         s.volume = self.volume;
         s.repeat = self.repeat;
         s.shuffle = self.shuffle;
-        s.upcoming = upcoming;
+        if s.upcoming.len() != self.queue.len().min(30)
+            || s.upcoming.iter().zip(self.queue.iter().take(30)).any(|(a, b)| a.id != b.id)
+        {
+            s.upcoming = self.queue.iter().take(30).cloned().collect();
+        }
     }
 
     // ---------- главный цикл ----------

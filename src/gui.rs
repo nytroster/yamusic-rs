@@ -2001,7 +2001,7 @@ pub fn run(start_hidden: bool) -> Result<(), slint::PlatformError> {
     });
 
     let tick = Timer::default();
-    tick.start(TimerMode::Repeated, Duration::from_millis(250), || with_ctx(|c| c.sync_player()));
+    tick.start(TimerMode::Repeated, Duration::from_millis(30), || with_ctx(|c| c.sync_player()));
     // Строки текста переключаются точнее, чем раз в 250 мс.
     let lyric_tick = Timer::default();
     lyric_tick.start(TimerMode::Repeated, Duration::from_millis(50), || {
@@ -3475,10 +3475,12 @@ impl Ctx {
     }
 
     fn sync_queue(self: &Rc<Self>, s: &crate::player::Shared) {
-        let ids: Vec<String> = s.upcoming.iter().map(|t| t.id.clone()).collect();
-        if self.st.borrow().queue_ids == ids {
+        if self.st.borrow().queue_ids.len() == s.upcoming.len()
+            && self.st.borrow().queue_ids.iter().zip(&s.upcoming).all(|(id, t)| id == &t.id)
+        {
             return;
         }
+        let ids: Vec<String> = s.upcoming.iter().map(|t| t.id.clone()).collect();
         self.st.borrow_mut().queue_ids = ids;
         let ui = self.ui();
         let app = ui.global::<App>();
