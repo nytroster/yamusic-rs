@@ -141,6 +141,7 @@ fn on_lifecycle(event: &slint::android::android_activity::PollEvent<'_>) {
     use slint::android::android_activity::{MainEvent, PollEvent};
     if let PollEvent::Main(MainEvent::Stop | MainEvent::LowMemory) = event {
         IMAGES.with(|i| i.clear());
+        pages::clear_cache();
         // M_PURGE_ALL у scudo, Android 12+. На старых версиях вызов просто ничего не делает.
         const M_PURGE_ALL: i32 = -104;
         unsafe extern "C" {

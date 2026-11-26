@@ -199,6 +199,8 @@ fn parts_of(block: usize, b: &Block) -> Vec<Part> {
     (0..n).step_by(PART_ROWS).map(|s| Part { block, rows: s..(s + PART_ROWS).min(n), loaded: false }).collect()
 }
 
+const CACHE_MAX: usize = 32;
+
 struct St {
     ui: slint::Weak<App>,
     api: Arc<Api>,
@@ -207,6 +209,7 @@ struct St {
     tab: i32,
     serial: u64,
     cache: HashMap<Key, PageData>,
+    cache_order: std::collections::VecDeque<Key>,
     search_timer: slint::Timer,
     /// Номер запроса поиска: устаревшие ответы не показываются.
     search_seq: u64,
@@ -231,6 +234,7 @@ pub fn start(ui: &App, api: Arc<Api>, player: Player) {
             tab: 0,
             serial: 0,
             cache: HashMap::new(),
+            cache_order: std::collections::VecDeque::new(),
             search_timer: slint::Timer::default(),
             search_seq: 0,
             menu_track: None,
@@ -291,10 +295,18 @@ pub fn open_artists(artists: &[api::Named]) {
     }
 }
 
+pub fn clear_cache() {
+    with(|s| {
+        s.cache.clear();
+        s.cache_order.clear();
+    });
+}
+
 fn tab(t: i32) {
     with(|s| {
         let Some(ui) = s.ui.upgrade() else { return };
         if t == 0 {
+            IMAGES.with(|i| i.cancel_pending());
             s.stack.clear();
             s.tab = 0;
             ui.set_tab(0);
@@ -302,6 +314,7 @@ fn tab(t: i32) {
             return;
         }
         if s.tab == t && s.stack.len() > 1 {
+            IMAGES.with(|i| i.cancel_pending());
             s.stack.truncate(1);
             s.show();
             return;
@@ -324,6 +337,7 @@ fn push(key: Key) {
 
 fn back() {
     with(|s| {
+        IMAGES.with(|i| i.cancel_pending());
         if let Some(ui) = s.ui.upgrade() {
             ui.invoke_refocus();
         }
@@ -342,7 +356,21 @@ fn back() {
 }
 
 impl St {
+    fn cache_put(&mut self, key: Key, data: PageData) {
+        self.cache_order.retain(|k| k != &key);
+        self.cache_order.push_back(key.clone());
+        self.cache.insert(key, data);
+        while self.cache.len() > CACHE_MAX {
+            if let Some(old) = self.cache_order.pop_front() {
+                self.cache.remove(&old);
+            } else {
+                break;
+            }
+        }
+    }
+
     fn open(&mut self, key: Key) {
+        IMAGES.with(|i| i.cancel_pending());
         let Some(ui) = self.ui.upgrade() else { return };
         if let Some(top) = self.stack.last_mut() {
             top.scroll = ui.global::<Pages>().get_scroll();
@@ -370,13 +398,13 @@ impl St {
     fn loaded(&mut self, id: u64, key: Key, res: Result<PageData, String>) {
         let Some(e) = self.stack.iter_mut().find(|e| e.id == id) else {
             if let Ok(d) = res {
-                self.cache.insert(key, d);
+                self.cache_put(key, d);
             }
             return;
         };
         match res {
             Ok(d) => {
-                self.cache.insert(key, d.clone());
+                self.cache_put(key, d.clone());
                 e.data = Some(d);
                 e.error.clear();
             }
@@ -962,7 +990,7 @@ fn load_block_images(blocks: &Rc<VecModel<PBlock>>, bi: usize, b: &Block, shown_
         if let Some(uri) = &b.image {
             let size = px(if b.kind == LIKES_HEAD { 84.0 } else { 420.0 });
             let (m, url) = (blocks.clone(), api::pic(uri, size));
-            images.get(&url, size, move |img| {
+            images.get_cancellable(&url, size, move |img| {
                 if let Some(mut row) = m.row_data(bi) {
                     row.image = img.clone();
                     m.set_row_data(bi, row);
@@ -977,7 +1005,7 @@ fn load_block_images(blocks: &Rc<VecModel<PBlock>>, bi: usize, b: &Block, shown_
             }
             for (slot, uri) in c.covers.iter().filter(|u| !u.is_empty()).take(2).enumerate() {
                 let m = cards.clone();
-                images.get(&api::pic(uri, size), size, move |img| {
+                images.get_cancellable(&api::pic(uri, size), size, move |img| {
                     if let Some(mut row) = m.row_data(i) {
                         if slot == 0 {
                             row.cover = img.clone();
@@ -994,7 +1022,7 @@ fn load_block_images(blocks: &Rc<VecModel<PBlock>>, bi: usize, b: &Block, shown_
         for (i, t) in b.tracks[shown_rows].iter().enumerate() {
             let Some(uri) = &t.cover else { continue };
             let m = rows.clone();
-            images.get(&api::pic(uri, size), size, move |img| {
+            images.get_cancellable(&api::pic(uri, size), size, move |img| {
                 if let Some(mut row) = m.row_data(i) {
                     row.cover = img.clone();
                     m.set_row_data(i, row);

@@ -76,7 +76,7 @@ pub struct Shared {
     pub has_plus: bool,
     pub track: Option<Track>,
     pub source: Source,
-    pub upcoming: Vec<Track>,
+    pub upcoming: Arc<Vec<Track>>,
     pub playing: bool,
     pub likes_revision: i32,
     /// Текущий трек в «Не нравится».
@@ -146,7 +146,7 @@ enum Msg {
     ReactionFinished { uid: String, id: String, seq: u64, kind: Reaction, remove: bool, result: Res<()> },
     Batch { res: Res<Batch>, replace: bool, gen: u64 },
     Audio { gen: u64, res: Res<Audio> },
-    Prefetch { id: String, res: Res<Audio> },
+    Prefetch { id: String, gen: u64, res: Res<Audio> },
     Resume(Res<Option<Resume>>),
 }
 
@@ -303,9 +303,8 @@ fn round3(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }
 
-/// Трек, который качается, и декодер, уже прочитавший его начало.
-/// Скачиваемый трек, его декодер и формат («MP3 320»).
-type Audio = (Arc<Buf>, Decoder<Reader>, String);
+/// Трек, который качается, декодер, отмена ожидания чтения и формат («MP3 320»).
+type Audio = (Arc<Buf>, Decoder<Reader>, Arc<crate::stream::Cancel>, String);
 
 /// Имя выхода Windows по умолчанию. На Linux звук идёт в «default», и за сменой устройства
 /// там следит PipeWire или PulseAudio.
@@ -369,8 +368,9 @@ fn load_track(api: &Api, t: &Track) -> Res<Audio> {
     let (again, id) = (api.clone(), t.id.clone());
     // Ссылка подписана и живёт недолго, поэтому для докачки берётся новая.
     let buf = Buf::download(api.open_from(&url, 0)?, move |from| again.open_from(&again.stream_url(&id)?.0, from))?;
-    let dec = Decoder::new(buf.reader()).map_err(|e| format!("не удалось декодировать: {e}"))?;
-    Ok((buf, dec, format))
+    let (reader, cancel) = buf.cancellable_reader();
+    let dec = Decoder::new(reader).map_err(|e| format!("не удалось декодировать: {e}"))?;
+    Ok((buf, dec, cancel, format))
 }
 
 /// Что последним играло в любом клиенте, уже с треками из API.
@@ -523,6 +523,7 @@ struct Engine {
     shuffle: bool,
     prefetch: Option<(String, Audio)>,
     prefetching: Option<String>,
+    prefetch_gen: u64,
     errors_in_row: u32,
     was_playing: bool,
     handled_seek: u64,
@@ -607,6 +608,7 @@ impl Engine {
             shuffle: false,
             prefetch: None,
             prefetching: None,
+            prefetch_gen: 0,
             errors_in_row: 0,
             was_playing: false,
             handled_seek: 0,
@@ -681,11 +683,16 @@ impl Engine {
     }
 
     /// Источник для звука: эквалайзер, декодирование наперёд и затухание для кроссфейда.
-    fn source(&mut self, src: Decoder<Reader>, fade_in: Duration) -> impl rodio::Source<Item = f32> + Send + 'static {
+    fn source(
+        &mut self,
+        src: Decoder<Reader>,
+        fade_in: Duration,
+        cancel: Arc<crate::stream::Cancel>,
+    ) -> impl rodio::Source<Item = f32> + Send + 'static {
         self.fade_out = Arc::default();
         let rate = self.audio.as_ref().map_or_else(|| src.sample_rate(), |(out, _)| out.sample_rate());
         let eq = Eq::new(src.convert_samples::<f32>(), self.eq.clone());
-        Fade::new(Ahead::new(eq, rate), fade_in, self.fade_out.clone())
+        Fade::new(Ahead::new_with_cancel(eq, rate, Some(Box::new(move || cancel.cancel()))), fade_in, self.fade_out.clone())
     }
 
     /// Пора ли начать кроссфейд: до конца трека осталось его время и следующий трек уже скачан.
@@ -799,8 +806,9 @@ impl Engine {
         if !self.ensure_audio() {
             return false;
         }
-        let Ok(src) = Decoder::new(buf.reader()) else { return false };
-        let src = self.source(src, Duration::ZERO);
+        let (reader, cancel) = buf.cancellable_reader();
+        let Ok(src) = Decoder::new(reader) else { return false };
+        let src = self.source(src, Duration::ZERO, cancel);
         let (vol, paused) = (self.gain(), self.paused);
         let Some(sink) = self.sink() else { return false };
         sink.pause();
@@ -1029,11 +1037,26 @@ impl Engine {
         self.queue.clear();
         self.prefetch = None;
         self.prefetching = None;
+        self.prefetch_gen += 1;
         self.fetching = false;
         self.batch_gen += 1;
         self.retry_at = None;
         self.batch_id.clear();
         self.session.clear();
+    }
+
+    /// Сбрасывает готовый или текущий prefetch, если голова очереди сменилась.
+    fn sync_prefetch(&mut self) {
+        let expected = self.queue.front().map(|t| t.id.as_str());
+        if self.prefetch.as_ref().is_some_and(|(id, _)| Some(id.as_str()) != expected) {
+            self.prefetch = None;
+        }
+        if self.prefetching.as_deref().is_some_and(|id| {
+            Some(id) != expected && (self.loaded || self.current.as_ref().is_none_or(|c| c.id != id))
+        }) {
+            self.prefetching = None;
+            self.prefetch_gen += 1;
+        }
     }
 
     fn reset(&mut self) {
@@ -1081,7 +1104,7 @@ impl Engine {
         if s.upcoming.len() != self.queue.len().min(30)
             || s.upcoming.iter().zip(self.queue.iter().take(30)).any(|(a, b)| a.id != b.id)
         {
-            s.upcoming = self.queue.iter().take(30).cloned().collect();
+            s.upcoming = Arc::new(self.queue.iter().take(30).cloned().collect());
         }
     }
 
@@ -1143,8 +1166,9 @@ impl Engine {
 
     fn replay(&mut self) -> bool {
         let Some(buf) = self.current_buf.clone() else { return false };
-        let Ok(src) = Decoder::new(buf.reader()) else { return false };
-        let src = self.source(src, Duration::ZERO);
+        let (reader, cancel) = buf.cancellable_reader();
+        let Ok(src) = Decoder::new(reader) else { return false };
+        let src = self.source(src, Duration::ZERO, cancel);
         if let Some(sink) = self.sink() {
             sink.append(src);
             sink.play();
@@ -1252,7 +1276,10 @@ impl Engine {
                     }
                 }
             }
-            Msg::Prefetch { id, res } => {
+            Msg::Prefetch { id, gen, res } => {
+                if gen != self.prefetch_gen {
+                    return;
+                }
                 if self.prefetching.as_deref() == Some(id.as_str()) {
                     self.prefetching = None;
                 }
@@ -1431,7 +1458,7 @@ impl Engine {
             Cmd::Enqueue { track, next } => {
                 if next {
                     self.queue.push_front(track);
-                    self.prefetch = None;
+                    self.sync_prefetch();
                     if self.loaded {
                         self.prefetch_next();
                     }
@@ -1452,7 +1479,7 @@ impl Engine {
                         v = l.all[i.min(l.all.len())..].to_vec();
                     }
                     self.queue.extend(v);
-                    self.prefetch = None;
+                    self.sync_prefetch();
                     if self.loaded {
                         self.prefetch_next();
                     }
@@ -1605,7 +1632,7 @@ impl Engine {
         self.merge_reactions(b.liked, Reaction::Like);
         if replace {
             self.queue.clear();
-            self.prefetch = None;
+            self.sync_prefetch();
         }
         // Пакет берётся как есть, как у оригинала: сервер сам решает, что повторить.
         // Убираем только то, что уже стоит в очереди или играет, и 18+, если их выключили.
@@ -1660,11 +1687,7 @@ impl Engine {
             return;
         }
         self.queue.retain(|t| t.batch_id.is_empty());
-        if let Some((id, _)) = &self.prefetch {
-            if !self.queue.iter().any(|t| t.id == *id) {
-                self.prefetch = None;
-            }
-        }
+        self.sync_prefetch();
         self.fetch_batch();
     }
 
@@ -1708,7 +1731,7 @@ impl Engine {
                 self.queue.retain(|t| !t.explicit);
             }
         }
-        self.prefetch = None;
+        self.sync_prefetch();
         if skip_current {
             self.end_current(Some("skip"), true, "skip");
             if let Some(cur) = self.current.take() {
@@ -1765,6 +1788,10 @@ impl Engine {
                 return;
             }
             if self.sh().status == Status::Ready { self.fetch_batch(); }
+        } else if !self.loaded && !self.sh().loading {
+            self.errors_in_row = 0;
+            self.start_current();
+            return;
         }
         if let Some(sink) = self.sink() { sink.play(); }
     }
@@ -1813,9 +1840,7 @@ impl Engine {
 
     fn prev(&mut self) {
         if self.loaded && self.pos() > 4.0 {
-            if let Some(s) = self.sink() {
-                let _ = s.try_seek(Duration::ZERO);
-            }
+            self.cmd(Cmd::Seek(0.0));
             return;
         }
         if !crate::api::allow_explicit() {
@@ -1830,9 +1855,7 @@ impl Engine {
             self.current = Some(p);
             self.start_current();
         } else if self.loaded {
-            if let Some(s) = self.sink() {
-                let _ = s.try_seek(Duration::ZERO);
-            }
+            self.cmd(Cmd::Seek(0.0));
         }
     }
 
@@ -1894,14 +1917,15 @@ impl Engine {
         }
         let Some(api) = self.api.clone() else { return };
         self.prefetching = Some(next.id.clone());
+        let gen = self.prefetch_gen;
         let tx = self.tx.clone();
         thread::spawn(move || {
             let res = load_track(&api, &next);
-            let _ = tx.send(Msg::Prefetch { id: next.id, res });
+            let _ = tx.send(Msg::Prefetch { id: next.id, gen, res });
         });
     }
 
-    fn play_loaded(&mut self, (buf, src, format): Audio) {
+    fn play_loaded(&mut self, (buf, src, cancel, format): Audio) {
         let Some(t) = self.current.clone() else { return };
         if !self.ensure_audio() {
             self.error("Не найдено аудиоустройство");
@@ -1909,7 +1933,7 @@ impl Engine {
             return;
         }
         let fade_in = std::mem::take(&mut self.fade_in);
-        let src = self.source(src, fade_in);
+        let src = self.source(src, fade_in, cancel);
         let vol = self.gain();
         let paused = self.paused;
         if let Some(sink) = self.sink() {
@@ -2076,6 +2100,7 @@ impl Engine {
             self.stop_audio();
             self.play_from_queue();
         } else {
+            self.paused = true;
             self.sh().loading = false;
         }
     }
@@ -2241,4 +2266,36 @@ fn wave_drops_list_repeat_and_keeps_track_repeat() {
     engine.cmd(Cmd::Wave(Source::Seed { station: "activity:road-trip".into(), header: String::new(), title: String::new() }));
     assert_eq!(after_list, Repeat::Off);
     assert_eq!(engine.repeat, Repeat::One);
+}
+
+#[cfg(test)]
+#[test]
+fn enqueue_next_and_recovery_and_prev_paused() {
+    let mut engine = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    let t1 = crate::api::parse_track(&serde_json::json!({"id": 1, "title": "First"})).unwrap();
+    let t2 = crate::api::parse_track(&serde_json::json!({"id": 2, "title": "Next"})).unwrap();
+    engine.queue.push_back(t1.clone());
+    engine.prefetching = Some("1".into());
+    let old_gen = engine.prefetch_gen;
+    engine.cmd(Cmd::Enqueue { track: t2, next: true });
+    assert!(engine.prefetching.is_none());
+    assert!(engine.prefetch_gen > old_gen);
+
+    engine.current = Some(t1);
+    engine.paused = false;
+    for _ in 0..5 {
+        engine.errors_in_row = 4;
+        engine.on_load_error("net".into());
+    }
+    assert!(engine.paused);
+    assert!(!engine.sh().loading);
+    engine.cmd(Cmd::Resume);
+    assert_eq!(engine.errors_in_row, 0);
+    assert!(engine.sh().loading);
+
+    engine.loaded = true;
+    engine.audio = None;
+    engine.held_pos = Some(12.0);
+    engine.prev();
+    assert_eq!(engine.held_pos, Some(0.0));
 }

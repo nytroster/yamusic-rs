@@ -16,9 +16,14 @@ const BUDGET: [usize; 2] = [16 << 20, 8 << 20];
 const TRIMMED: [usize; 2] = [10 << 20, 4 << 20];
 const WORKERS: usize = 4;
 
-/// (адрес, размер, можно отменить при уходе со страницы)
-type Queue = Arc<(Mutex<Vec<(String, u32, bool)>>, Condvar)>;
+/// (адрес, размер)
+type Queue = Arc<(Mutex<Vec<(String, u32)>>, Condvar)>;
 type Waiter = Box<dyn FnOnce(&Image)>;
+
+struct WaitGroup {
+    cancellable: bool,
+    waiters: Vec<Waiter>,
+}
 
 struct Entry {
     image: Image,
@@ -31,7 +36,7 @@ struct Inner {
     cache: HashMap<String, Entry>,
     bytes: usize,
     tick: u64,
-    waiting: HashMap<String, Vec<Waiter>>,
+    waiting: HashMap<String, WaitGroup>,
 }
 
 #[derive(Clone)]
@@ -66,7 +71,7 @@ fn worker(http: Client, queue: Queue) {
             while q.is_empty() {
                 q = cv.wait(q).unwrap();
             }
-            let (url, px, _) = q.pop().unwrap();
+            let (url, px) = q.pop().unwrap();
             (url, px)
         };
         let src = url.rsplit_once('#').map_or(url.as_str(), |(u, _)| u);
@@ -129,23 +134,31 @@ impl Images {
             return;
         }
         let first = !inner.waiting.contains_key(url);
-        inner.waiting.entry(url.to_string()).or_default().push(Box::new(f));
+        let group = inner.waiting.entry(url.to_string()).or_insert_with(|| WaitGroup { cancellable, waiters: Vec::new() });
+        group.cancellable &= cancellable;
+        group.waiters.push(Box::new(f));
         drop(inner);
         if first {
             let (lock, cv) = &*self.queue;
-            lock.lock().unwrap().push((url.to_string(), px, cancellable));
+            lock.lock().unwrap().push((url.to_string(), px));
             cv.notify_one();
         }
     }
 
     /// Убрать из очереди отменяемые запросы, которые ещё не начали качать (ушли со страницы).
     pub fn cancel_pending(&self) {
+        let mut inner = self.inner.borrow_mut();
         let (lock, _) = &*self.queue;
         let mut q = lock.lock().unwrap();
-        let dropped: Vec<String> = q.iter().filter(|e| e.2).map(|e| e.0.clone()).collect();
-        q.retain(|e| !e.2);
+        let mut dropped = Vec::new();
+        q.retain(|(url, _)| {
+            let drop_it = inner.waiting.get(url).is_some_and(|w| w.cancellable);
+            if drop_it {
+                dropped.push(url.clone());
+            }
+            !drop_it
+        });
         drop(q);
-        let mut inner = self.inner.borrow_mut();
         for u in dropped {
             inner.waiting.remove(&u);
         }
@@ -180,7 +193,7 @@ impl Images {
 
     fn done(&self, url: String, buf: Option<SharedPixelBuffer<Rgba8Pixel>>) {
         let mut inner = self.inner.borrow_mut();
-        let waiters = inner.waiting.remove(&url).unwrap_or_default();
+        let waiters = inner.waiting.remove(&url).map(|g| g.waiters).unwrap_or_default();
         let Some(buf) = buf else { return };
         let bytes = buf.as_bytes().len();
         let image = Image::from_rgba8(buf);

@@ -49,9 +49,10 @@ public class MediaService extends Service {
     /** Вызывается из Rust с любого потока. */
     public static void update(final Context ctx, final String title, final String artist, final byte[] cover,
             final long duration, final long position, final boolean isPlaying, final boolean liked) {
+        final Bitmap art = cover == null ? null : BitmapFactory.decodeByteArray(cover, 0, cover.length);
         main.post(new Runnable() {
             public void run() {
-                show(ctx.getApplicationContext(), title, artist, cover, duration, position, isPlaying, liked);
+                show(ctx.getApplicationContext(), title, artist, art, duration, position, isPlaying, liked);
             }
         });
     }
@@ -76,7 +77,7 @@ public class MediaService extends Service {
         });
     }
 
-    private static void show(Context ctx, String title, String artist, byte[] cover, long duration, long position,
+    private static void show(Context ctx, String title, String artist, Bitmap art, long duration, long position,
             boolean isPlaying, boolean liked) {
         app = ctx;
         if (session == null) {
@@ -91,10 +92,11 @@ public class MediaService extends Service {
                 public void onCustomAction(String a, Bundle extras) { action("like".equals(a) ? LIKE : DISLIKE); }
             });
             Intent open = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
-            session.setSessionActivity(PendingIntent.getActivity(ctx, 0, open, PendingIntent.FLAG_IMMUTABLE));
+            if (open != null) {
+                session.setSessionActivity(PendingIntent.getActivity(ctx, 0, open, PendingIntent.FLAG_IMMUTABLE));
+            }
             session.setActive(true);
         }
-        Bitmap art = cover == null ? null : BitmapFactory.decodeByteArray(cover, 0, cover.length);
         MediaMetadata.Builder meta = new MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, title)
                 .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
@@ -230,7 +232,10 @@ public class MediaService extends Service {
         }
         String a = intent == null ? null : intent.getAction();
         if (a != null) {
-            action(Integer.parseInt(a));
+            try {
+                action(Integer.parseInt(a));
+            } catch (NumberFormatException ignored) {
+            }
         }
         return START_NOT_STICKY;
     }

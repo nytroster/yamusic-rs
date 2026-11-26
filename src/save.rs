@@ -41,7 +41,8 @@ pub fn audio_ext(b: &[u8]) -> &'static str {
 }
 
 pub fn track_file_stem(t: &Track) -> String {
-    file_name_max(&format!("{} — {}", t.artists, t.title), 120)
+    let title = if t.version.is_empty() { t.title.clone() } else { format!("{} ({})", t.title, t.version) };
+    file_name_max(&format!("{} — {title}", t.artists), 120)
 }
 
 /// Трек уже скачан: готовый файл (не `.part`) с ненулевым размером.
@@ -139,7 +140,10 @@ pub fn save_track(api: &Api, dir: &std::path::Path, t: &Track, flac: bool, stop:
                 out.sync_all().map_err(|e| e.to_string())?;
             }
             let _ = std::fs::remove_file(&part);
-            std::fs::rename(&tagged, &path).map_err(|e| e.to_string())?;
+            if let Err(e) = std::fs::rename(&tagged, &path) {
+                let _ = std::fs::remove_file(&tagged);
+                return Err(e.to_string());
+            }
         } else {
             std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
         }
@@ -148,4 +152,13 @@ pub fn save_track(api: &Api, dir: &std::path::Path, t: &Track, flac: bool, stop:
     finish().inspect_err(|_| {
         let _ = std::fs::remove_file(&part);
     })
+}
+
+#[cfg(test)]
+#[test]
+fn track_file_stem_distinguishes_versions() {
+    let orig = crate::api::parse_track(&serde_json::json!({"id": 1, "title": "Song", "artists": [{"name": "Band"}]})).unwrap();
+    let remix = crate::api::parse_track(&serde_json::json!({"id": 2, "title": "Song", "version": "Remix", "artists": [{"name": "Band"}]})).unwrap();
+    assert_ne!(track_file_stem(&orig), track_file_stem(&remix));
+    assert!(track_file_stem(&remix).contains("(Remix)"));
 }

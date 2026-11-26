@@ -25,6 +25,7 @@ pub struct Ahead<S> {
     shared: Arc<Shared>,
     rx: Receiver<(u64, Vec<f32>)>,
     worker: Thread,
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
     chunk: Vec<f32>,
     at: usize,
     ended: bool,
@@ -34,7 +35,12 @@ pub struct Ahead<S> {
 }
 
 impl<S: Source<Item = f32> + Send + 'static> Ahead<S> {
+    #[cfg(test)]
     pub fn new(inner: S, output_rate: u32) -> Self {
+        Self::new_with_cancel(inner, output_rate, None)
+    }
+
+    pub fn new_with_cancel(inner: S, output_rate: u32, on_drop: Option<Box<dyn FnOnce() + Send>>) -> Self {
         let (channels, total) = (inner.channels(), inner.total_duration());
         let per_sec = output_rate as usize * channels.max(1) as usize;
         let (tx, rx) = sync_channel((per_sec * AHEAD.as_millis() as usize / 1000 / CHUNK).max(2));
@@ -46,11 +52,17 @@ impl<S: Source<Item = f32> + Send + 'static> Ahead<S> {
         let worker = thread::Builder::new()
             .name("decode".into())
             .spawn(move || loop {
+                if sh.closed.load(Ordering::SeqCst) {
+                    return;
+                }
                 let (gen, chunk) = {
                     let mut resampler = src.lock().unwrap();
                     let samples = resampler.by_ref().take(CHUNK).collect::<Vec<f32>>();
                     (sh.gen.load(Ordering::SeqCst), samples)
                 };
+                if sh.closed.load(Ordering::SeqCst) {
+                    return;
+                }
                 let end = chunk.is_empty();
                 if tx.send((gen, chunk)).is_err() {
                     return;
@@ -66,13 +78,16 @@ impl<S: Source<Item = f32> + Send + 'static> Ahead<S> {
             .expect("decode thread")
             .thread()
             .clone();
-        Ahead { resampler, shared, rx, worker, chunk: Vec::new(), at: 0, ended: false, channels, rate: output_rate, total }
+        Ahead { resampler, shared, rx, worker, on_drop, chunk: Vec::new(), at: 0, ended: false, channels, rate: output_rate, total }
     }
 }
 
 impl<S> Drop for Ahead<S> {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::SeqCst);
+        if let Some(cancel) = self.on_drop.take() {
+            cancel();
+        }
         self.worker.unpark();
     }
 }

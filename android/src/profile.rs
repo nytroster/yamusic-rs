@@ -16,6 +16,8 @@ const SUPPORT_CHAT: &str =
 thread_local! {
     static API: RefCell<Option<Arc<Api>>> = const { RefCell::new(None) };
     static RELEASE_PAGE: RefCell<String> = const { RefCell::new(String::new()) };
+    static EQ_STATE: RefCell<(bool, f32, [f32; 10])> = const { RefCell::new((false, 1.0, [0.0; 10])) };
+    static EQ_SAVE: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
 }
 
 /// Картинки тем из APK оригинала.
@@ -59,6 +61,7 @@ pub fn bind(ui: &App, player: &Player) {
     api::ADD_TO_END.store(c.add_to_end, Relaxed);
     player.send(Cmd::AllowExplicit(c.allow_explicit));
     player.send(Cmd::Crossfade(c.crossfade()));
+    EQ_STATE.with(|s| *s.borrow_mut() = (c.eq_on, c.eq_preamp, c.eq_gains));
     player.eq.set(c.eq_on, c.eq_preamp, &c.eq_gains);
     if c.check_updates {
         check_updates(ui);
@@ -109,8 +112,15 @@ pub fn bind(ui: &App, player: &Player) {
     let (weak, pl) = (ui.as_weak(), player.clone());
     p.on_eq_changed(move || {
         let Some(ui) = weak.upgrade() else { return };
+        EQ_SAVE.with(|t| *t.borrow_mut() = None);
         let mut c = Config::load();
         c.eq_on = ui.global::<Prof>().get_eq_on();
+        EQ_STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.0 = c.eq_on;
+            c.eq_preamp = s.1;
+            c.eq_gains = s.2;
+        });
         pl.eq.set(c.eq_on, c.eq_preamp, &c.eq_gains);
         c.save();
     });
@@ -118,26 +128,49 @@ pub fn bind(ui: &App, player: &Player) {
     let (weak, pl) = (ui.as_weak(), player.clone());
     p.on_eq_band(move |i, v| {
         let Some(ui) = weak.upgrade() else { return };
-        let mut c = Config::load();
-        let Some(g) = c.eq_gains.get_mut(i.max(0) as usize) else { return };
-        *g = (v * 2.0).round() / 2.0;
-        c.eq_preset = 0;
+        let Ok(idx) = usize::try_from(i) else { return };
+        if idx >= 10 {
+            return;
+        }
+        let gain = (v * 2.0).round() / 2.0;
+        let (on, preamp, gains) = EQ_STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.2[idx] = gain;
+            *s
+        });
         let p = ui.global::<Prof>();
-        p.get_eq_gains().set_row_data(i as usize, *g);
+        p.get_eq_gains().set_row_data(idx, gain);
         p.set_eq_preset(0);
-        pl.eq.set(c.eq_on, c.eq_preamp, &c.eq_gains);
-        c.save();
+        pl.eq.set(on, preamp, &gains);
+        let t = slint::Timer::default();
+        t.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(400), move || {
+            EQ_SAVE.with(|t| *t.borrow_mut() = None);
+            let mut c = Config::load();
+            EQ_STATE.with(|s| {
+                let s = *s.borrow();
+                c.eq_on = s.0;
+                c.eq_preamp = s.1;
+                c.eq_gains = s.2;
+            });
+            c.eq_preset = 0;
+            c.save();
+        });
+        EQ_SAVE.with(|slot| *slot.borrow_mut() = Some(t));
     });
 
     let (weak, pl) = (ui.as_weak(), player.clone());
     p.on_eq_pick(move |i| {
         let Some(ui) = weak.upgrade() else { return };
+        EQ_SAVE.with(|t| *t.borrow_mut() = None);
         let i = (i.max(0) as usize).min(eq::PRESETS.len() - 1);
         let mut c = Config::load();
         c.eq_preset = i;
         // «Своя настройка» оставляет то, что накручено руками.
         if i > 0 {
             c.eq_gains = eq::PRESETS[i].1;
+            EQ_STATE.with(|s| s.borrow_mut().2 = c.eq_gains);
+        } else {
+            EQ_STATE.with(|s| c.eq_gains = s.borrow().2);
         }
         let p = ui.global::<Prof>();
         p.set_eq_preset(i as i32);

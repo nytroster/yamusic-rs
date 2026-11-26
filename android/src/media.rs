@@ -97,7 +97,15 @@ pub fn start(player: Player) {
 }
 
 fn download(url: &str) -> Option<Vec<u8>> {
-    let resp = reqwest::blocking::get(url).ok()?.error_for_status().ok()?;
+    static HTTP: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    let http = HTTP.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .expect("http client")
+    });
+    let resp = http.get(url).send().ok()?.error_for_status().ok()?;
     resp.bytes().ok().map(|b| b.to_vec())
 }
 

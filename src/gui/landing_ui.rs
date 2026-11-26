@@ -267,7 +267,9 @@ impl Ctx {
         let Some(model) = LS.with(|l| l.borrow().model.clone()) else { return };
         let empty = || LBlock { kind: SharedString::new(), ..Default::default() };
         let Some(b) = b.filter(|b| !is_empty(b)) else {
-            model.set_row_data(i, empty());
+            if model.row_data(i).is_some_and(|r| !r.kind.is_empty()) {
+                model.set_row_data(i, empty());
+            }
             return;
         };
         let mut kind = view_kind(&def.kind).to_string();
@@ -515,8 +517,9 @@ impl Ctx {
             "album" | "playlist" if play => self.play_target(target, title),
             "artist" if play => {
                 if let Some(net) = self.st.borrow().net.clone() {
-                    net.play_artist(&self.player, arg, title, None);
-                    self.start();
+                    net.play_artist(&self.player, arg, title, None, || {
+                        let _ = slint::invoke_from_event_loop(|| with_ctx(|c| c.start()));
+                    });
                 }
             }
             _ => self.open_target(target, title),

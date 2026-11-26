@@ -106,6 +106,9 @@ pub fn remove() {
     unsafe {
         Shell_NotifyIconW(NIM_DELETE, &nid);
         DestroyWindow(t.hwnd);
+        if !t.icon.is_null() {
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(t.icon);
+        }
     }
 }
 

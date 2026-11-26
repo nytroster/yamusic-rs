@@ -114,6 +114,28 @@ struct State {
     wave_tune: Vec<(crate::api::WaveSettingGroup, usize, Vec<Image>)>,
     /// Аккаунт и ключ списка, для которого можно отменить загрузку.
     download: Option<ListDownload>,
+    sync_tick: Timer,
+    /// Текущий период `sync_tick` в миллисекундах (0 — остановлен).
+    sync_rate: u16,
+    cfg_save_timer: Option<Timer>,
+    sync_snap: Option<SyncSnap>,
+}
+
+#[derive(PartialEq)]
+struct SyncSnap {
+    has_track: bool,
+    playing: bool,
+    likes_revision: i32,
+    loading: bool,
+    format: String,
+    duration: f32,
+    volume: f32,
+    shuffle: bool,
+    repeat: i32,
+    source: Source,
+    liked: bool,
+    disliked: bool,
+    started: bool,
 }
 
 /// Трейлер: треки звучат по 12,5 с с середины, потом следующий.
@@ -212,6 +234,7 @@ fn listen_time(secs: u64) -> String {
 }
 
 fn date_ru(iso: &str) -> String {
+    use chrono::Datelike;
     const MONTHS: [&str; 12] = [
         "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря",
     ];
@@ -220,7 +243,7 @@ fn date_ru(iso: &str) -> String {
     if m == 0 || m > 12 {
         return String::new();
     }
-    let this_year = 1970 + (crate::config::now_secs() / 31_556_952) as u32;
+    let this_year = chrono::Local::now().year() as u32;
     if y == this_year {
         format!("{d} {}", MONTHS[m as usize - 1])
     } else {
@@ -280,34 +303,79 @@ impl Ctx {
             self.st.borrow_mut().started = true;
         }
         let started = self.st.borrow().started;
-        app.set_has_track(started && s.track.is_some());
-        app.set_playing(s.playing);
-        app.set_likes_revision(s.likes_revision);
-        app.set_loading(s.loading);
-        app.set_position(s.position);
-        app.set_track_format(s.format.as_str().into());
-        app.set_duration(s.duration);
-        app.set_volume(s.volume);
-        app.set_shuffle(s.shuffle);
-        app.set_repeat(match s.repeat {
+        let has_track = started && s.track.is_some();
+        let repeat = match s.repeat {
             Repeat::Off => 0,
             Repeat::All => 1,
             Repeat::One => 2,
-        });
-        app.set_is_wave(s.source.station().is_some());
-        // Обычная «Моя волна» подписана просто; всё остальное — «челка» со сбросом.
-        let (source_title, context) = match &s.source {
-            Source::Wave => ("Моя волна".to_string(), false),
-            Source::Seed { header, title, .. } if title.is_empty() => (header.clone(), true),
-            Source::Seed { header, title, .. } if header == "Моя волна" => (title.clone(), true),
-            Source::Seed { header, title, .. } => (format!("{header} «{title}»"), true),
-            Source::List { title, .. } => (title.clone(), true),
         };
-        app.set_source_title(source_title.into());
-        app.set_wave_context(context);
+        let liked = s.track.as_ref().filter(|_| started).is_some_and(|t| self.player.is_liked(&t.id));
+        let disliked = s.track.as_ref().filter(|_| started).is_some_and(|_| s.disliked);
+        let snap = SyncSnap {
+            has_track,
+            playing: s.playing,
+            likes_revision: s.likes_revision,
+            loading: s.loading,
+            format: s.format.clone(),
+            duration: s.duration,
+            volume: s.volume,
+            shuffle: s.shuffle,
+            repeat,
+            source: s.source.clone(),
+            liked,
+            disliked,
+            started,
+        };
+        if self.st.borrow().sync_snap.as_ref() != Some(&snap) {
+            app.set_has_track(has_track);
+            app.set_playing(s.playing);
+            app.set_likes_revision(s.likes_revision);
+            app.set_loading(s.loading);
+            app.set_track_format(s.format.as_str().into());
+            app.set_duration(s.duration);
+            app.set_volume(s.volume);
+            app.set_shuffle(s.shuffle);
+            app.set_repeat(repeat);
+            app.set_is_wave(s.source.station().is_some());
+            // Обычная «Моя волна» подписана просто; всё остальное — «челка» со сбросом.
+            let (source_title, context) = match &s.source {
+                Source::Wave => ("Моя волна".to_string(), false),
+                Source::Seed { header, title, .. } if title.is_empty() => (header.clone(), true),
+                Source::Seed { header, title, .. } if header == "Моя волна" => (title.clone(), true),
+                Source::Seed { header, title, .. } => (format!("{header} «{title}»"), true),
+                Source::List { title, .. } => (title.clone(), true),
+            };
+            app.set_source_title(source_title.into());
+            app.set_wave_context(context);
+            app.set_can_prev(s.track.is_some());
+            app.set_liked(liked);
+            app.set_disliked(disliked);
+            self.st.borrow_mut().sync_snap = Some(snap);
+        }
+        if app.get_position() != s.position {
+            app.set_position(s.position);
+        }
         self.sync_wheel(&s.source);
 
-        app.set_can_prev(s.track.is_some());
+        let want_rate = if s.playing || self.st.borrow().trailer.is_some() {
+            30
+        } else if s.loading || app.get_page() == Page::Settings {
+            500
+        } else {
+            0
+        };
+        {
+            let mut st = self.st.borrow_mut();
+            if st.sync_rate != want_rate {
+                st.sync_rate = want_rate;
+                if want_rate == 0 {
+                    st.sync_tick.stop();
+                } else {
+                    st.sync_tick.start(TimerMode::Repeated, Duration::from_millis(want_rate as u64), || with_ctx(|c| c.sync_player()));
+                }
+            }
+        }
+
         let playing_now = started && s.playing;
         self.sync_vibe(playing_now, s.track.as_ref().and_then(|t| t.color));
 
@@ -322,13 +390,13 @@ impl Ctx {
         if app.get_fullscreen() && app.get_fs_mode() == 2 {
             self.sync_lyrics();
         }
-        let Some(t) = s.track.filter(|_| started) else {
-            app.set_title(SharedString::new());
-            app.set_artists(SharedString::new());
+        let Some(t) = s.track.as_ref().filter(|_| started) else {
+            if !app.get_title().is_empty() {
+                app.set_title(SharedString::new());
+                app.set_artists(SharedString::new());
+            }
             return;
         };
-        app.set_liked(self.player.is_liked(&t.id));
-        app.set_disliked(s.disliked);
         let changed = self.st.borrow().track_id.as_deref() != Some(t.id.as_str());
         if changed {
             self.st.borrow_mut().track_id = Some(t.id.clone());
@@ -576,6 +644,9 @@ impl Ctx {
                 self.refresh_grid();
             }
             _ => {}
+        }
+        if page == Page::Settings || from == Page::Settings {
+            self.sync_player();
         }
     }
 
@@ -2019,6 +2090,10 @@ pub fn run(start_hidden: bool) -> Result<(), slint::PlatformError> {
             trailer: None,
             wave_tune: Vec::new(),
             download: None,
+            sync_tick: Timer::default(),
+            sync_rate: 0,
+            cfg_save_timer: None,
+            sync_snap: None,
         }),
     });
     CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
@@ -2074,9 +2149,8 @@ pub fn run(start_hidden: bool) -> Result<(), slint::PlatformError> {
     app.on_set_volume(move |v| {
         p.send(Cmd::Volume(v));
         with_ctx(|c| {
-            let mut st = c.st.borrow_mut();
-            st.cfg.volume = v;
-            st.cfg.save();
+            c.st.borrow_mut().cfg.volume = v;
+            c.schedule_cfg_save();
         });
     });
     app.on_format_time(|s| mmss(s).into());
@@ -2411,19 +2485,8 @@ pub fn run(start_hidden: bool) -> Result<(), slint::PlatformError> {
         }
     });
 
-    let tick = Timer::default();
-    tick.start(TimerMode::Repeated, Duration::from_millis(30), || with_ctx(|c| c.sync_player()));
-    // Строки текста переключаются точнее, чем раз в 250 мс.
-    let lyric_tick = Timer::default();
-    lyric_tick.start(TimerMode::Repeated, Duration::from_millis(50), || {
-        with_ctx(|c| {
-            let ui = c.ui();
-            let app = ui.global::<App>();
-            if app.get_fullscreen() && app.get_fs_mode() == 2 && app.get_playing() {
-                c.update_lyric_current(c.player.state().position);
-            }
-        })
-    });
+    // Первичная синхронизация (дальше таймер включается только при воспроизведении/настройках).
+    with_ctx(|c| c.sync_player());
 
     // «Как в системе» следит за темой Windows и на ходу. На Linux её отдаёт портал через
     // gdbus, запускать его каждые пару секунд не стоит.
@@ -2468,6 +2531,7 @@ pub fn run(start_hidden: bool) -> Result<(), slint::PlatformError> {
         reveal(&ui);
     }
     slint::run_event_loop_until_quit()?;
+    with_ctx(|c| c.flush_cfg_save());
     player.leave();
     save_places(&ui, &places);
     sys::cleanup();
@@ -2830,6 +2894,7 @@ impl Ctx {
             st.cfg.forget_token();
             st.cfg.forget_refresh();
             st.cfg.token_expires = None;
+            st.cfg_save_timer = None;
             st.cfg.save();
             st.net = None;
             st.started = false;
@@ -2837,6 +2902,29 @@ impl Ctx {
             st.pins.clear();
             st.history.clear();
             st.forward.clear();
+            st.liked_albums.clear();
+            st.liked_playlists.clear();
+            st.liked_artists.clear();
+            st.disliked_artists = None;
+            st.coll_shown = None;
+            st.list_key = None;
+            st.list_shown = None;
+            st.artist_key = None;
+            st.artist_shown = None;
+            st.search_shown = None;
+            st.results_key = None;
+            st.results_shown = None;
+            st.cards.clear();
+            st.wheel_seeds = None;
+            st.tune_seeds.clear();
+            st.sync_snap = None;
+            if let Some(d) = st.download.take() {
+                d.stop.store(true, Ordering::Relaxed);
+            }
+            if st.sync_rate != 0 {
+                st.sync_tick.stop();
+                st.sync_rate = 0;
+            }
         }
         let ui = self.ui();
         let app = ui.global::<App>();
@@ -3127,7 +3215,13 @@ impl Ctx {
         if tracks.is_empty() {
             return;
         }
-        if self.player.state().track.as_ref().map(|t| t.id.as_str()) == tracks.get(start).map(|t| t.id.as_str()) {
+        let st = self.player.state();
+        let same_track = st.track.as_ref().map(|t| t.id.as_str()) == tracks.get(start).map(|t| t.id.as_str());
+        let same_source = match &st.source {
+            Source::List { kind: k, id: sid, .. } => *k == kind && (sid == id || kind == ListKind::Likes),
+            _ => false,
+        };
+        if same_track && same_source {
             self.player.send(Cmd::PlayPause);
             return;
         }
@@ -4026,7 +4120,7 @@ impl Ctx {
         let active = if (start > 0.0 && pos < start) || end.is_some_and(|e| pos > e) {
             None
         } else {
-            st.lyrics.iter().position(|l| pos >= l.from && l.to.is_none_or(|to| to >= pos))
+            st.lyrics.iter().rposition(|l| pos >= l.from && l.to.is_none_or(|to| to >= pos))
         };
         if let Some(i) = active {
             st.lyric_target = i as i32;
@@ -4083,7 +4177,7 @@ impl Ctx {
 
     fn sync_queue(self: &Rc<Self>, s: &crate::player::Shared) {
         if self.st.borrow().queue_ids.len() == s.upcoming.len()
-            && self.st.borrow().queue_ids.iter().zip(&s.upcoming).all(|(id, t)| id == &t.id)
+            && self.st.borrow().queue_ids.iter().zip(s.upcoming.iter()).all(|(id, t)| id == &t.id)
         {
             return;
         }
@@ -4176,7 +4270,23 @@ impl Ctx {
         }
         app.set_quality(c.quality as i32);
         crate::api::QUALITY.store(c.quality, std::sync::atomic::Ordering::Relaxed);
-        c.save();
+    }
+
+    fn schedule_cfg_save(self: &Rc<Self>) {
+        let t = Timer::default();
+        t.start(TimerMode::SingleShot, Duration::from_millis(400), || {
+            with_ctx(|c| {
+                c.st.borrow_mut().cfg_save_timer = None;
+                c.st.borrow().cfg.save();
+            });
+        });
+        self.st.borrow_mut().cfg_save_timer = Some(t);
+    }
+
+    fn flush_cfg_save(&self) {
+        if self.st.borrow_mut().cfg_save_timer.take().is_some() {
+            self.st.borrow().cfg.save();
+        }
     }
 }
 
@@ -4719,9 +4829,10 @@ fn register_extra(app: &App) {
         with_ctx(|c| {
             let Some((id, name)) = c.current_artist() else { return };
             if let Some(net) = c.st.borrow().net.clone() {
-                net.play_artist(&c.player, &id, &name, None);
+                net.play_artist(&c.player, &id, &name, None, || {
+                    let _ = slint::invoke_from_event_loop(|| with_ctx(|c| c.start()));
+                });
             }
-            c.start();
         })
     });
     app.on_artist_play_track(|i| {
@@ -4779,6 +4890,7 @@ fn register_extra(app: &App) {
         with_ctx(|c| {
             c.st.borrow_mut().cfg.quality = q.clamp(0, 2) as u8;
             c.apply_eq();
+            c.schedule_cfg_save();
         })
     });
     app.on_eq_toggle(|| {
@@ -4786,6 +4898,7 @@ fn register_extra(app: &App) {
             let on = !c.st.borrow().cfg.eq_on;
             c.st.borrow_mut().cfg.eq_on = on;
             c.apply_eq();
+            c.schedule_cfg_save();
         })
     });
     app.on_eq_set_band(|i, v| {
@@ -4801,6 +4914,7 @@ fn register_extra(app: &App) {
                 st.cfg.eq_preset = 0;
             }
             c.apply_eq();
+            c.schedule_cfg_save();
         })
     });
     app.on_eq_set_preamp(|v| {
@@ -4811,6 +4925,7 @@ fn register_extra(app: &App) {
             }
             c.st.borrow_mut().cfg.eq_preamp = gain;
             c.apply_eq();
+            c.schedule_cfg_save();
         })
     });
     app.on_eq_select_preset(|i| {
@@ -4825,6 +4940,7 @@ fn register_extra(app: &App) {
                 }
             }
             c.apply_eq();
+            c.schedule_cfg_save();
         })
     });
     app.on_open_wave_settings(|| with_ctx(|c| c.open_wave_settings()));

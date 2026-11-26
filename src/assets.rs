@@ -257,7 +257,13 @@ impl Sprite {
         let head_end = sym.find('>')?;
         let head = &sym[..head_end];
         let view_box = head.split("viewBox=\"").nth(1)?.split('"').next()?;
-        let body = &sym[head_end + 1..sym.len() - "</symbol>".len()];
+        let body = if sym[..=head_end].ends_with("/>") {
+            ""
+        } else {
+            let tag = sym.get(1..head_end)?.split(|c: char| c.is_whitespace() || c == '/').next().filter(|t| !t.is_empty())?;
+            let close = format!("</{tag}>");
+            sym.get(head_end + 1..)?.strip_suffix(&close)?
+        };
         let mut defs = String::new();
         for part in body.split("url(#").skip(1) {
             let rid = part.split(')').next().unwrap_or("");
@@ -305,5 +311,16 @@ mod tests {
         let s = Sprite::load(&mut a).unwrap();
         let svg = s.svg("addToPlaylist_xxs", &HashMap::new()).unwrap();
         assert!(svg.contains("<clipPath"));
+    }
+
+    #[test]
+    fn svg_handles_self_closing_and_non_symbol_elements() {
+        let s = Sprite {
+            src: r#"<svg><symbol id="sc" viewBox="0 0 1 1"/><g id="grp" viewBox="0 0 2 2"><path d="M0 0"/></g></svg>"#.into(),
+        };
+        let sc = s.svg("sc", &HashMap::new()).unwrap();
+        assert!(sc.contains("viewBox=\"0 0 1 1\""));
+        let grp = s.svg("grp", &HashMap::new()).unwrap();
+        assert!(grp.contains("<path d=\"M0 0\"/>"));
     }
 }

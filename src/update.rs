@@ -43,14 +43,19 @@ pub struct Release {
     pub exe: Option<(String, u64, String)>,
 }
 
-fn client() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
+fn client() -> Result<&'static reqwest::blocking::Client, String> {
+    static HTTP: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    if let Some(c) = HTTP.get() {
+        return Ok(c);
+    }
+    let c = reqwest::blocking::Client::builder()
         // GitHub API без User-Agent отвечает 403.
         .user_agent(concat!("yamusic-rs/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(HTTP.get_or_init(|| c))
 }
 
 /// «v1.2.3» / «1.2.3» → (1, 2, 3). Пре-релизы (`/releases/latest` их и так не отдаёт) не нужны.

@@ -3,7 +3,8 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use reqwest::blocking::Response;
@@ -89,8 +90,14 @@ impl Buf {
         Ok(buf)
     }
 
+    #[cfg(test)]
     pub fn reader(self: &Arc<Self>) -> Reader {
-        Reader { buf: self.clone(), pos: 0 }
+        self.cancellable_reader().0
+    }
+
+    pub fn cancellable_reader(self: &Arc<Self>) -> (Reader, Arc<Cancel>) {
+        let cancel = Arc::new(Cancel { flag: AtomicBool::new(false), buf: Arc::downgrade(self) });
+        (Reader { buf: self.clone(), pos: 0, cancel: cancel.clone() }, cancel)
     }
 
     /// Загрузка закончилась, успешно или нет.
@@ -99,16 +106,33 @@ impl Buf {
     }
 
     /// Ждёт, пока придёт больше `pos` байтов или загрузка закончится.
-    fn wait_past(&self, pos: u64) -> io::Result<MutexGuard<'_, State>> {
+    fn wait_past(&self, pos: u64, cancel: &AtomicBool) -> io::Result<MutexGuard<'_, State>> {
         let mut st = self.state.lock().unwrap();
-        while st.have <= pos && !st.done {
+        while st.have <= pos && !st.done && !cancel.load(Ordering::Acquire) {
             let (next, t) = self.cv.wait_timeout(st, STALL).unwrap();
             st = next;
             if t.timed_out() && st.have <= pos && !st.done {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "трек перестал загружаться"));
             }
         }
+        if cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "чтение прервано"));
+        }
         Ok(st)
+    }
+}
+
+pub struct Cancel {
+    flag: AtomicBool,
+    buf: Weak<Buf>,
+}
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+        if let Some(buf) = self.buf.upgrade() {
+            buf.cv.notify_all();
+        }
     }
 }
 
@@ -186,11 +210,12 @@ fn read_at(f: &File, out: &mut [u8], at: u64) -> io::Result<usize> {
 pub struct Reader {
     buf: Arc<Buf>,
     pos: u64,
+    cancel: Arc<Cancel>,
 }
 
 impl Read for Reader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let st = self.buf.wait_past(self.pos)?;
+        let st = self.buf.wait_past(self.pos, &self.cancel.flag)?;
         let have = st.have;
         if self.pos >= have {
             return match &st.err {
@@ -218,7 +243,7 @@ impl Seek for Reader {
                 };
                 let len = match len {
                     Some(n) => n,
-                    None => self.buf.wait_past(u64::MAX)?.have,
+                    None => self.buf.wait_past(u64::MAX, &self.cancel.flag)?.have,
                 };
                 len.checked_add_signed(d)
             }
@@ -260,5 +285,19 @@ mod tests {
         let mut tail = String::new();
         r.read_to_string(&mut tail).unwrap();
         assert_eq!(tail, "de");
+    }
+
+    #[test]
+    fn cancel_unblocks_waiting_reader() {
+        let buf = Arc::new(Buf::new().unwrap());
+        let (mut r, cancel) = buf.cancellable_reader();
+        let t = std::thread::spawn(move || {
+            let mut byte = [0u8; 1];
+            r.read(&mut byte)
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        cancel.cancel();
+        let err = t.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     }
 }

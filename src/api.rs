@@ -1186,11 +1186,15 @@ impl Api {
     }
 
     pub fn collection(&self, uid: &str) -> Res<Collection> {
-        let (likes_count, likes_preview) = self.collection_likes()?;
-        let top = self.get_raw("/personal/top/artists/month?count=5").unwrap_or_default();
-        let pls = self.get_raw("/landing-blocks/collection/playlists-liked-and-playlists-created?count=8").unwrap_or_default();
-        let albums = self.get_raw("/landing-blocks/collection/albums-liked-and-albums-presaved?count=8").unwrap_or_default();
-        let likes_cover = self.likes_cover(uid);
+        let (likes, top, pls, albums, likes_cover) = std::thread::scope(|s| {
+            let likes = s.spawn(|| self.collection_likes());
+            let top = s.spawn(|| self.get_raw("/personal/top/artists/month?count=5").unwrap_or_default());
+            let pls = s.spawn(|| self.get_raw("/landing-blocks/collection/playlists-liked-and-playlists-created?count=8").unwrap_or_default());
+            let albums = s.spawn(|| self.get_raw("/landing-blocks/collection/albums-liked-and-albums-presaved?count=8").unwrap_or_default());
+            let cover = s.spawn(|| self.likes_cover(uid));
+            (likes.join().unwrap(), top.join().unwrap(), pls.join().unwrap(), albums.join().unwrap(), cover.join().unwrap())
+        });
+        let (likes_count, likes_preview) = likes?;
         Ok(Collection {
             likes_count,
             likes_cover,
@@ -1202,17 +1206,31 @@ impl Api {
     }
 
     pub fn search_landing(&self) -> Res<SearchLanding> {
-        let sug = self.get_raw("/search/suggestions/q2v").unwrap_or_default();
-        let chart = self.get_raw("/landing/block/chart").unwrap_or_default();
+        let (sug, chart, mixes, missed, new_playlists, history) = std::thread::scope(|s| {
+            let sug = s.spawn(|| self.get_raw("/search/suggestions/q2v").unwrap_or_default());
+            let chart = s.spawn(|| self.get_raw("/landing/block/chart").unwrap_or_default());
+            let mixes = s.spawn(|| self.get_raw("/landing/block/mixes/mixes_music"));
+            let missed = s.spawn(|| self.get_raw("/landing/block/editorial/compilation/foreign").unwrap_or_default());
+            let new_playlists = s.spawn(|| self.get_raw("/landing-blocks/new-playlists").unwrap_or_default());
+            let history = s.spawn(|| self.get_raw("/landing-blocks/history").unwrap_or_default());
+            (
+                sug.join().unwrap(),
+                chart.join().unwrap(),
+                mixes.join().unwrap(),
+                missed.join().unwrap(),
+                new_playlists.join().unwrap(),
+                history.join().unwrap(),
+            )
+        });
         Ok(SearchLanding {
             suggestions: sug
                 .get("items")
                 .and_then(|i| i.as_array())
                 .map(|a| a.iter().filter_map(|x| x.get("query")?.as_str().map(String::from)).collect())
                 .unwrap_or_default(),
-            mixes: cards(&self.get_raw("/landing/block/mixes/mixes_music")?),
-            missed: cards(&self.get_raw("/landing/block/editorial/compilation/foreign").unwrap_or_default()),
-            new_playlists: cards(&self.get_raw("/landing-blocks/new-playlists").unwrap_or_default()),
+            mixes: cards(&mixes?),
+            missed: cards(&missed),
+            new_playlists: cards(&new_playlists),
             chart: chart
                 .pointer("/chart/tracks")
                 .and_then(|t| t.as_array())
@@ -1228,16 +1246,36 @@ impl Api {
                         .collect()
                 })
                 .unwrap_or_default(),
-            history: cards(&self.get_raw("/landing-blocks/history").unwrap_or_default()),
+            history: cards(&history),
         })
     }
 
     pub fn artist_full(&self, id: &str) -> Res<ArtistFull> {
-        let info = self.get_raw(&format!("/artists/{id}/info"))?;
+        let (info, tracks, fam, studio, albums, playlists, compilations, similar, release) = std::thread::scope(|s| {
+            let block = |b: &'static str| move || cards(&self.get_raw(&format!("/artists/{id}/blocks/{b}")).unwrap_or_default());
+            let info = s.spawn(|| self.get_raw(&format!("/artists/{id}/info")));
+            let tracks = s.spawn(|| self.get_raw(&format!("/artists/{id}/tracks")).unwrap_or_default());
+            let fam = s.spawn(|| self.get_raw(&format!("/artists/{id}/familiar-you/info?withWaveInfo=true&withCollectionInfo=true")).unwrap_or_default());
+            let studio = s.spawn(block("artist-studio-albums"));
+            let albums = s.spawn(block("artist-albums"));
+            let playlists = s.spawn(block("artist-playlists"));
+            let compilations = s.spawn(block("artist-compilations"));
+            let similar = s.spawn(block("similar-artists"));
+            let release = s.spawn(|| self.get_raw(&format!("/artists/{id}/blocks/artist-release")).ok().and_then(|v| release_card(&v)));
+            (
+                info.join().unwrap(),
+                tracks.join().unwrap(),
+                fam.join().unwrap(),
+                studio.join().unwrap(),
+                albums.join().unwrap(),
+                playlists.join().unwrap(),
+                compilations.join().unwrap(),
+                similar.join().unwrap(),
+                release.join().unwrap(),
+            )
+        });
+        let info = info?;
         let a = info.get("artist").and_then(parse_artist).ok_or("нет данных об исполнителе")?;
-        let tracks = self.get_raw(&format!("/artists/{id}/tracks")).unwrap_or_default();
-        let fam = self.get_raw(&format!("/artists/{id}/familiar-you/info?withWaveInfo=true&withCollectionInfo=true")).unwrap_or_default();
-        let block = |b: &str| cards(&self.get_raw(&format!("/artists/{id}/blocks/{b}")).unwrap_or_default());
         // Сервер отдаёт альбомы вперемешку, у оригинала новые идут первыми (#52).
         let by_year = |mut v: Vec<Card>| {
             v.sort_by_key(|c| std::cmp::Reverse(c.year.get(..4).and_then(|y| y.parse::<u32>().ok()).unwrap_or(0)));
@@ -1253,12 +1291,12 @@ impl Api {
             familiar_tracks: fam.pointer("/collection/trackCount").and_then(|x| x.as_u64()).unwrap_or(0)
                 + fam.pointer("/wave/trackCount").and_then(|x| x.as_u64()).unwrap_or(0),
             familiar_albums: fam.pointer("/collection/albumCount").and_then(|x| x.as_u64()).unwrap_or(0),
-            studio: by_year(block("artist-studio-albums")),
-            albums: by_year(block("artist-albums")),
-            playlists: block("artist-playlists"),
-            compilations: block("artist-compilations"),
-            similar: block("similar-artists"),
-            release: self.get_raw(&format!("/artists/{id}/blocks/artist-release")).ok().and_then(|v| release_card(&v)),
+            studio: by_year(studio),
+            albums: by_year(albums),
+            playlists,
+            compilations,
+            similar,
+            release,
         })
     }
 
@@ -1457,12 +1495,30 @@ impl Api {
     }
 
     pub fn tracks(&self, ids: &[String]) -> Res<Vec<Track>> {
-        let mut out = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(250) {
+        let fetch_chunk = |chunk: &[String]| -> Res<Vec<Track>> {
             let v = self.send(self.req(Method::POST, "/tracks").form(&[("track-ids", chunk.join(","))]))?;
-            if let Some(a) = v.as_array() {
-                out.extend(a.iter().filter_map(parse_track));
+            Ok(v.as_array().map(|a| a.iter().filter_map(parse_track).collect()).unwrap_or_default())
+        };
+        let chunks: Vec<&[String]> = ids.chunks(250).collect();
+        if chunks.len() <= 1 {
+            return chunks.first().map(|c| fetch_chunk(c)).unwrap_or_else(|| Ok(Vec::new()));
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: Vec<std::sync::Mutex<Option<Res<Vec<Track>>>>> = (0..chunks.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        let workers = chunks.len().min(4);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(chunk) = chunks.get(i) else { break };
+                    let res = fetch_chunk(chunk);
+                    *results[i].lock().unwrap() = Some(res);
+                });
             }
+        });
+        let mut out = Vec::with_capacity(ids.len());
+        for slot in results {
+            out.extend(slot.into_inner().unwrap().expect("chunk result")?);
         }
         Ok(out)
     }
@@ -1773,7 +1829,7 @@ impl Api {
         let items = v.get("tracks").and_then(|t| t.as_array()).cloned().unwrap_or_default();
         let revision = v.get("revision").and_then(Value::as_u64);
         let mut tracks: Vec<Track> = items.iter().enumerate().filter_map(|(index, i)| Some(playlist_entry_track(i, parse_track(i.get("track")?)?, revision, index))).collect();
-        if tracks.is_empty() && !items.is_empty() {
+        if tracks.is_empty() && !items.is_empty() && !items.iter().any(|i| i.get("track").is_some_and(Value::is_object)) {
             let ids: Vec<String> = items.iter().filter_map(|i| s(i.get("id"))).collect();
             let found: std::collections::HashMap<_, _> = self.tracks(&ids)?.into_iter().map(|t| (t.id.clone(), t)).collect();
             tracks = items.iter().enumerate().filter_map(|(index, item)| {
@@ -2033,7 +2089,12 @@ impl Api {
     /// Поднятый `stop` прерывает загрузку на следующем куске.
     pub fn download_to(&self, url: &str, path: &std::path::Path, stop: &std::sync::atomic::AtomicBool) -> Res<u64> {
         use std::io::{Read as _, Write as _};
-        let mut resp = self.http.get(url).send().map_err(|e| format!("сеть: {}", crate::config::chain(&e)))?;
+        let mut resp = self
+            .http
+            .get(url)
+            .timeout(Duration::from_secs(600))
+            .send()
+            .map_err(|e| format!("сеть: {}", crate::config::chain(&e)))?;
         if !resp.status().is_success() {
             return Err(format!("HTTP {}", resp.status()));
         }

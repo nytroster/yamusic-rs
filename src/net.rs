@@ -196,6 +196,9 @@ fn fetch(api: &Api, uid: &str, key: &str) -> Res<Data> {
     }
 }
 
+/// Через сколько секунд можно повторить автоматически проваленный сетевой запрос при повторном обращении.
+const ERR_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
 impl Net {
     pub fn new(api: Api, uid: String, notify: Notify) -> Self {
         Net { api, uid, store: Default::default(), notify, toast: Default::default() }
@@ -205,8 +208,18 @@ impl Net {
     pub fn get(&self, key: &str) -> Option<Result<Arc<Data>, String>> {
         let mut st = self.store.lock().unwrap();
         if let Some(s) = st.get_mut(key) {
+            let retry_err = !s.loading && matches!(s.data, Some(Err(_))) && s.at.elapsed() >= ERR_TTL;
+            if !retry_err {
+                if matches!(s.data, Some(Ok(_))) {
+                    s.at = Instant::now();
+                }
+                return s.data.clone();
+            }
+            s.loading = true;
             s.at = Instant::now();
-            return s.data.clone();
+            drop(st);
+            self.load(key);
+            return None;
         }
         st.insert(key.to_string(), Slot { data: None, loading: true, refresh_again: false, at: Instant::now() });
         if st.len() > 80 {
@@ -312,6 +325,7 @@ impl Net {
                 (Some(Ok(_)), Err(_)) => {}
                 (_, res) => slot.data = Some(res),
             }
+            slot.at = Instant::now();
             slot.loading = false;
             drop(st);
             notify();
@@ -325,7 +339,7 @@ impl Net {
     }
 
     /// «Слушать» у исполнителя: все его треки по кругу, начиная с `start`.
-    pub fn play_artist(&self, player: &Player, id: &str, name: &str, start: Option<String>) {
+    pub fn play_artist(&self, player: &Player, id: &str, name: &str, start: Option<String>, on_ready: impl FnOnce() + Send + 'static) {
         let (api, player, id, name, me) = (self.api.clone(), player.clone(), id.to_string(), name.to_string(), self.clone());
         std::thread::spawn(move || match api.artist_tracks(&id) {
             Ok(tracks) => {
@@ -336,6 +350,7 @@ impl Net {
                     start,
                     after: After::Loop,
                 });
+                on_ready();
             }
             Err(e) => me.say(format!("Не удалось загрузить треки исполнителя: {e}")),
         });
