@@ -39,6 +39,7 @@ struct Ctx {
     /// Лёгкий режим работы: без анимаций, кэши меньше.
     lite: Cell<bool>,
     player: Player,
+    progress: Cell<Option<player_ui::Progress>>,
     platform: PlatformHandles,
     images: Images,
     tracks: Rc<VecModel<TrackItem>>,
@@ -248,6 +249,7 @@ pub fn run(start_hidden: bool) -> Result<(), slint::PlatformError> {
         ui: ui.as_weak(),
         lite: Cell::new(lite),
         player: player.clone(),
+        progress: Cell::new(None),
         platform,
         images: Images::new(lite),
         tracks,

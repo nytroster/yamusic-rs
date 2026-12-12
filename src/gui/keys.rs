@@ -50,7 +50,7 @@ impl Action {
 /// Строки окна «Горячие клавиши» в порядке оригинала: действие, имя в config.json, подпись и
 /// клавиши по умолчанию. Сколько клавиш по умолчанию, столько ячеек в строке. Esc не меняется.
 const LISTED: [(Action, &str, &str, &[KeyCode]); 13] = [
-    (Action::TogglePlay, "play", "Включить музыку/поставить на паузу", &[KeyCode::KeyK]),
+    (Action::TogglePlay, "play", "Включить музыку/поставить на паузу", &[KeyCode::KeyK, KeyCode::Space]),
     (Action::ToggleMute, "mute", "Отключить/включить звук", &[KeyCode::KeyM]),
     (Action::Forward, "forward", "Промотать вперед", &[KeyCode::ArrowRight, KeyCode::KeyL]),
     (Action::Backward, "backward", "Промотать назад", &[KeyCode::ArrowLeft, KeyCode::KeyJ]),
@@ -179,7 +179,12 @@ fn bindings_from(saved: &BTreeMap<String, Vec<String>>) -> Bindings {
     for (row, l) in LISTED.iter().enumerate() {
         let Some(keys) = saved.get(l.1) else { continue };
         for (slot, name) in keys.iter().enumerate().take(b[row].len()) {
-            b[row][slot] = key_by_name(name);
+            // Сохранённое назначение важнее нового стандартного (например, пробела).
+            if let Some(code) = key_by_name(name) {
+                assign(&mut b, row, slot, code);
+            } else {
+                b[row][slot] = None;
+            }
         }
     }
     b
@@ -508,10 +513,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keymap_matches_original() {
+    fn default_keymap() {
         let none = ModifiersState::empty();
         let table = [
             (KeyCode::KeyK, Action::TogglePlay),
+            (KeyCode::Space, Action::TogglePlay),
             (KeyCode::KeyM, Action::ToggleMute),
             (KeyCode::ArrowUp, Action::VolumeUp),
             (KeyCode::ArrowDown, Action::VolumeDown),
@@ -531,10 +537,9 @@ mod tests {
         for (code, a) in table {
             assert_eq!(action(code, none, false), Some(a), "{code:?}");
         }
-        // Пробел у оригинала не занят, с модификаторами ничего не срабатывает.
-        assert_eq!(action(KeyCode::Space, none, false), None);
         for m in [ModifiersState::CONTROL, ModifiersState::SHIFT, ModifiersState::ALT, ModifiersState::SUPER] {
             assert_eq!(action(KeyCode::KeyK, m, false), None);
+            assert_eq!(action(KeyCode::Space, m, false), None);
             assert_eq!(action(KeyCode::ArrowRight, m, false), None);
         }
     }
@@ -545,7 +550,7 @@ mod tests {
         for code in [KeyCode::KeyN, KeyCode::KeyP, KeyCode::ArrowUp, KeyCode::ArrowDown, KeyCode::ArrowLeft, KeyCode::KeyJ, KeyCode::ArrowRight, KeyCode::KeyL] {
             assert!(action(code, none, true).is_some(), "{code:?}");
         }
-        for code in [KeyCode::KeyK, KeyCode::KeyM, KeyCode::KeyF, KeyCode::KeyD, KeyCode::KeyR, KeyCode::KeyS, KeyCode::KeyW, KeyCode::Escape] {
+        for code in [KeyCode::Space, KeyCode::KeyK, KeyCode::KeyM, KeyCode::KeyF, KeyCode::KeyD, KeyCode::KeyR, KeyCode::KeyS, KeyCode::KeyW, KeyCode::Escape] {
             assert_eq!(action(code, none, true), None, "{code:?}");
         }
     }
@@ -570,13 +575,24 @@ mod tests {
         let mut b = default_bindings();
         // K у «Лайка» (строка 6) снимается с паузы (строка 0).
         assign(&mut b, 6, 0, KeyCode::KeyK);
-        assert_eq!(b[0], vec![None]);
+        assert_eq!(b[0], vec![None, Some(KeyCode::Space)]);
         assert_eq!(b[6], vec![Some(KeyCode::KeyK)]);
         let saved = bindings_to_config(&b);
-        assert_eq!(saved["play"], vec![String::new()]);
+        assert_eq!(saved["play"], vec![String::new(), "Space".to_string()]);
         assert_eq!(bindings_from(&saved), b);
         // Чего нет в настройках, остаётся по умолчанию.
         assert_eq!(bindings_from(&BTreeMap::new()), default_bindings());
+    }
+
+    #[test]
+    fn legacy_space_binding_is_preserved() {
+        let mut saved = BTreeMap::from([("play".to_string(), vec!["KeyK".to_string()])]);
+        assert_eq!(bindings_from(&saved), default_bindings());
+        saved.insert("mute".to_string(), vec!["Space".to_string()]);
+        let b = bindings_from(&saved);
+        assert_eq!(b[0], vec![Some(KeyCode::KeyK), None]);
+        assert_eq!(b[1], vec![Some(KeyCode::Space)]);
+        assert_eq!(bindings_from(&bindings_to_config(&b)), b);
     }
 
     #[test]

@@ -946,13 +946,14 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
     });
 
     let tick = Timer::default();
-    tick.start(TimerMode::Repeated, Duration::from_millis(250), || with_ctx(|c| c.sync_player()));
-    // Строки текста переключаются точнее, чем раз в 250 мс.
-    let lyric_tick = Timer::default();
-    lyric_tick.start(TimerMode::Repeated, Duration::from_millis(50), || {
+    tick.start(TimerMode::Repeated, super::player_ui::PLAYER_TICK, || with_ctx(|c| c.sync_player()));
+    // Обновляем шкалу и текст чаще, чем всё состояние плеера.
+    let progress_tick = Timer::default();
+    progress_tick.start(TimerMode::Repeated, Duration::from_millis(50), || {
         with_ctx(|c| {
             let ui = c.ui();
             let app = ui.global::<App>();
+            c.update_progress(&app);
             if app.get_fullscreen() && app.get_fs_mode() == 2 && app.get_playing() {
                 c.update_lyric_current(c.player.state().position);
             }
@@ -999,8 +1000,8 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
         });
     });
     #[cfg(windows)]
-    let timers = vec![tick, lyric_tick, theme_tick];
+    let timers = vec![tick, progress_tick, theme_tick];
     #[cfg(not(windows))]
-    let timers = vec![tick, lyric_tick];
+    let timers = vec![tick, progress_tick];
     timers
 }

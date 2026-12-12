@@ -19,6 +19,23 @@ thread_local! {
     static VOLUME_SAVE: Timer = Timer::default();
 }
 
+pub(super) const PLAYER_TICK: Duration = Duration::from_millis(250);
+
+/// Интерполируем только показания шкалы, не меняя позицию движка.
+#[derive(Clone, Copy)]
+pub(super) struct Progress {
+    start: Instant,
+    from: f32,
+    to: f32,
+}
+
+impl Progress {
+    fn at(self, elapsed: Duration) -> f32 {
+        let fraction = (elapsed.as_secs_f32() / PLAYER_TICK.as_secs_f32()).min(1.0);
+        self.from + (self.to - self.from) * fraction
+    }
+}
+
 pub(super) fn rgb(c: [u8; 3]) -> Color {
     Color::from_rgb_u8(c[0], c[1], c[2])
 }
@@ -92,6 +109,16 @@ impl Ctx {
         app.set_toast_has_cover(true);
     }
 
+    pub(super) fn update_progress(&self, app: &App) {
+        if let Some(progress) = self.progress.get() {
+            let elapsed = progress.start.elapsed();
+            app.set_position(progress.at(elapsed));
+            if elapsed >= PLAYER_TICK {
+                self.progress.set(None);
+            }
+        }
+    }
+
     pub(super) fn sync_player(self: &Rc<Self>) {
         let s = self.player.state();
         let ui = self.ui();
@@ -125,7 +152,14 @@ impl Ctx {
         self.update_source(&s.source);
         app.set_likes_revision(s.likes_revision);
         app.set_loading(s.loading);
-        app.set_position(s.position);
+        let from = app.get_position();
+        let same_track = s.track.as_ref().is_some_and(|t| self.st.borrow().track_id.as_ref() == Some(&t.id));
+        if app.get_motion() && s.playing && !s.loading && same_track && s.position > from && s.position - from < 1.0 {
+            self.progress.set(Some(Progress { start: Instant::now(), from, to: s.position }));
+        } else {
+            self.progress.set(None);
+            app.set_position(s.position);
+        }
         app.set_track_format(s.format.as_str().into());
         app.set_duration(s.duration);
         app.set_volume(s.volume);
@@ -556,6 +590,7 @@ pub(super) fn bind(app: &App, player: &Player) {
     app.on_prev(move || p.send(Cmd::Prev));
     app.on_seek(|seconds| with_ctx(|c| {
         if let Some(position) = c.player.seek(seconds) {
+            c.progress.set(None);
             c.ui().global::<App>().set_position(position);
         }
     }));
@@ -731,4 +766,18 @@ pub(super) fn bind(app: &App, player: &Player) {
         yamusic_core::audio::eq::PRESETS.iter().map(|p| SharedString::from(p.0)).collect::<Vec<_>>(),
     ))));
     with_ctx(|c| c.apply_eq());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_interpolates_without_overshooting() {
+        let progress = Progress { start: Instant::now(), from: 10.0, to: 10.25 };
+        assert_eq!(progress.at(Duration::ZERO), 10.0);
+        assert_eq!(progress.at(PLAYER_TICK / 2), 10.125);
+        assert_eq!(progress.at(PLAYER_TICK), 10.25);
+        assert_eq!(progress.at(PLAYER_TICK * 2), 10.25);
+    }
 }
